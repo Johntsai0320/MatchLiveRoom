@@ -38,6 +38,79 @@ const LOL_PRO_LEAGUE_IDS = [
 
 const ESPN_BASE = 'https://site.api.espn.com/apis/site/v2/sports';
 
+/* Perf: Intl formatters are expensive to construct; build once and reuse. */
+const FMT_MATCH_TIME = new Intl.DateTimeFormat('zh-TW', {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+const FMT_TIME_NOW = new Intl.DateTimeFormat('zh-TW', {
+  hour: 'numeric',
+  minute: 'numeric',
+  second: 'numeric',
+  hour12: false,
+});
+
+/* Perf: small LRU response cache + per-channel AbortController.
+   - ttl:      max age (ms) a cached entry may be served; 0 = always hit network.
+   - channel:  a newer request on the same channel aborts the older in-flight one. */
+const FETCH_CACHE_MAX = 64;
+const fetchCache = new Map(); // key -> { ts, data, prefetched }
+const fetchChannels = new Map(); // channel -> AbortController
+const PREFETCH_TTL_MS = 20000;
+
+function cacheGet(key, ttl) {
+  const hit = fetchCache.get(key);
+  if (!hit) return undefined;
+  const effTtl = hit.prefetched ? Math.max(ttl, PREFETCH_TTL_MS) : ttl;
+  if (Date.now() - hit.ts > effTtl) return undefined;
+  hit.prefetched = false;
+  fetchCache.delete(key); // refresh LRU order
+  fetchCache.set(key, hit);
+  return hit;
+}
+
+function cacheSet(key, data, prefetched = false) {
+  fetchCache.delete(key);
+  fetchCache.set(key, { ts: Date.now(), data, prefetched });
+  while (fetchCache.size > FETCH_CACHE_MAX) {
+    fetchCache.delete(fetchCache.keys().next().value);
+  }
+}
+
+async function cachedFetchJson(url, { ttl = 0, headers, channel, okOnly = true, prefetched = false } = {}) {
+  const key = headers ? `${url}|${JSON.stringify(headers)}` : url;
+  if (ttl > 0 || prefetched === false) {
+    const hit = ttl > 0 ? cacheGet(key, ttl) : undefined;
+    if (hit) return hit.data;
+  }
+  let signal;
+  if (channel) {
+    const prev = fetchChannels.get(channel);
+    if (prev) prev.abort();
+    const ctl = new AbortController();
+    fetchChannels.set(channel, ctl);
+    signal = ctl.signal;
+  }
+  const init = { cache: 'no-store' };
+  if (headers) init.headers = headers;
+  if (signal) init.signal = signal;
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const err = new Error(`HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  if (res.status === 204) return null;
+  const data = await res.json();
+  cacheSet(key, data, prefetched);
+  return data;
+}
+
+const isAbortError = (err) => Boolean(err && err.name === 'AbortError');
+
 const state = {
   allMatches: [],
   filteredMatches: [],
@@ -156,11 +229,12 @@ const els = {
 
 async function fetchLeagueScoreboard(leagueCfg) {
   const url = `${ESPN_BASE}/${leagueCfg.sport}/${leagueCfg.leaguePath}/scoreboard`;
-  const response = await fetch(url, { cache: 'no-store' });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} for ${leagueCfg.key}`);
+  let data;
+  try {
+    data = await cachedFetchJson(url);
+  } catch (err) {
+    throw new Error(`${err.message} for ${leagueCfg.key}`);
   }
-  const data = await response.json();
   const events = Array.isArray(data.events) ? data.events : [];
   return events.map((ev) => normalizeEspnEvent(ev, leagueCfg));
 }
@@ -256,16 +330,20 @@ function normalizeEspnEvent(ev, leagueCfg) {
    1B. Riot LoL Esports Official Public API (Worlds, MSI, LCK, LPL, LCP, LEC)
    ========================================================================== */
 
-async function fetchLoLEsportsJson(endpointPath) {
-  const response = await fetch(`${LOL_API_BASE}/${endpointPath}`, {
-    headers: { 'x-api-key': LOL_PUBLIC_API_KEY },
-    cache: 'no-store',
-  });
-  if (!response.ok) {
-    throw new Error(`LoL Esports API HTTP ${response.status}`);
+async function fetchLoLEsportsJson(endpointPath, opts = {}) {
+  try {
+    return await cachedFetchJson(`${LOL_API_BASE}/${endpointPath}`, {
+      ...opts,
+      headers: { 'x-api-key': LOL_PUBLIC_API_KEY },
+    });
+  } catch (err) {
+    if (err.status) throw new Error(`LoL Esports API HTTP ${err.status}`);
+    throw err;
   }
-  return response.json();
 }
+
+// Riot schedule changes slowly -> poll it every 5 min; getLive stays on the 30s sync loop.
+const LOL_SCHEDULE_TTL_MS = 300000;
 
 async function fetchAllLoLEsportsMatches() {
   const worldsQuery = LOL_WORLDS_LEAGUE_IDS.map((id) => `leagueId=${id}`).join('&');
@@ -273,8 +351,8 @@ async function fetchAllLoLEsportsMatches() {
 
   const [liveRes, worldsRes, proRes] = await Promise.allSettled([
     fetchLoLEsportsJson('getLive?hl=zh-TW'),
-    fetchLoLEsportsJson(`getSchedule?hl=zh-TW&${worldsQuery}`),
-    fetchLoLEsportsJson(`getSchedule?hl=zh-TW&${proQuery}`),
+    fetchLoLEsportsJson(`getSchedule?hl=zh-TW&${worldsQuery}`, { ttl: LOL_SCHEDULE_TTL_MS }),
+    fetchLoLEsportsJson(`getSchedule?hl=zh-TW&${proQuery}`, { ttl: LOL_SCHEDULE_TTL_MS }),
   ]);
 
   const rawEvents = [];
@@ -472,9 +550,13 @@ async function syncAllScoreboards(preserveSelection = true) {
   updateLeagueCounts();
   applyLeagueFilter(preserveSelection);
 
-  const liveTotal = state.allMatches.filter((m) => m.state === 'in').length;
-  const lolTotal = state.allMatches.filter((m) => m.isEsports).length;
-  const nowStr = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+  let liveTotal = 0;
+  let lolTotal = 0;
+  for (const m of state.allMatches) {
+    if (m.state === 'in') liveTotal += 1;
+    if (m.isEsports) lolTotal += 1;
+  }
+  const nowStr = formatTimeNow();
   updateApiStatus(
     'online',
     `API 直連正常 · ${liveTotal} 場 LIVE / 含 ${lolTotal} 場電競 / 共 ${state.allMatches.length} 場`
@@ -491,15 +573,15 @@ function updateApiStatus(mode, text) {
 }
 
 function updateLeagueCounts() {
-  const counts = {
-    ALL: state.allMatches.length,
-    LIVE: state.allMatches.filter((m) => m.state === 'in').length,
-    'lol-worlds': state.allMatches.filter((m) => m.leagueKey === 'lol-worlds').length,
-    'lol-pro': state.allMatches.filter((m) => m.leagueKey === 'lol-pro').length,
-  };
+  // Single pass over matches instead of one filter() per league.
+  const counts = { ALL: state.allMatches.length, LIVE: 0, 'lol-worlds': 0, 'lol-pro': 0 };
   ESPN_LEAGUES.forEach((l) => {
-    counts[l.key] = state.allMatches.filter((m) => m.leagueKey === l.key).length;
+    counts[l.key] = 0;
   });
+  for (const m of state.allMatches) {
+    if (m.state === 'in') counts.LIVE += 1;
+    if (m.leagueKey in counts) counts[m.leagueKey] += 1;
+  }
 
   Object.entries(counts).forEach(([key, val]) => {
     const badge = document.getElementById(`count-${key}`);
@@ -600,23 +682,25 @@ function renderTickerStrip() {
     })
     .join('');
 
-  els.tickerStrip.querySelectorAll('.ticker-card').forEach((card) => {
-    card.addEventListener('click', () => {
-      const idx = Number(card.getAttribute('data-match-idx'));
-      const wasSelected = state.currentMatchIndex === idx;
-      // Pause auto-rotation when user explicitly clicks a match to inspect its data
-      if (state.autoRotate) {
-        state.autoRotate = false;
-        els.btnToggleRotate.classList.remove('active');
-        els.rotateIcon.innerHTML = '&#9654;';
-        updateRotationProgressUI();
-      }
-      selectMatchByIndex(idx, true);
-      if (wasSelected) {
-        openDataCenterModal();
-      }
-    });
-  });
+}
+
+// Delegated handler (bound once in bindEvents) - survives innerHTML re-renders.
+function onTickerClick(e) {
+  const card = e.target.closest('.ticker-card');
+  if (!card || !els.tickerStrip.contains(card)) return;
+  const idx = Number(card.getAttribute('data-match-idx'));
+  const wasSelected = state.currentMatchIndex === idx;
+  // Pause auto-rotation when user explicitly clicks a match to inspect its data
+  if (state.autoRotate) {
+    state.autoRotate = false;
+    els.btnToggleRotate.classList.remove('active');
+    els.rotateIcon.innerHTML = '&#9654;';
+    updateRotationProgressUI();
+  }
+  selectMatchByIndex(idx, true);
+  if (wasSelected) {
+    openDataCenterModal();
+  }
 }
 
 function selectMatchByIndex(idx, resetTimer = true) {
@@ -839,22 +923,17 @@ function renderPeriodSelectorBar(match) {
   `;
 
   els.gamePeriodBar.innerHTML = html;
-  els.gamePeriodBar.querySelectorAll('.period-chip').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const pKey = btn.getAttribute('data-period-key') || 'ALL';
-      selectPeriodOrGame(pKey, false);
-    });
-  });
-
   if (els.modalPeriodBar) {
     els.modalPeriodBar.innerHTML = html;
-    els.modalPeriodBar.querySelectorAll('.period-chip').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const pKey = btn.getAttribute('data-period-key') || 'ALL';
-        selectPeriodOrGame(pKey, true);
-      });
-    });
   }
+}
+
+function makePeriodChipHandler(fromModal) {
+  return (e) => {
+    const btn = e.target.closest('.period-chip');
+    if (!btn) return;
+    selectPeriodOrGame(btn.getAttribute('data-period-key') || 'ALL', fromModal);
+  };
 }
 
 async function selectPeriodOrGame(periodKey, fromModal = false) {
@@ -967,15 +1046,15 @@ function renderLinescoreTable(match) {
       </tbody>
     </table>
   `;
+}
 
-  els.linescoreWrapper.querySelectorAll('[data-col-period]').forEach((cell) => {
-    cell.addEventListener('click', () => {
-      const pNum = cell.getAttribute('data-col-period');
-      if (!pNum) return;
-      const nextPeriod = String(state.selectedPeriod) === pNum ? 'ALL' : pNum;
-      selectPeriodOrGame(nextPeriod, false);
-    });
-  });
+function onLinescoreClick(e) {
+  const cell = e.target.closest('[data-col-period]');
+  if (!cell) return;
+  const pNum = cell.getAttribute('data-col-period');
+  if (!pNum) return;
+  const nextPeriod = String(state.selectedPeriod) === pNum ? 'ALL' : pNum;
+  selectPeriodOrGame(nextPeriod, false);
 }
 
 function updateMomentumUI(awayAbbr, homeAbbr, awayPct, homePct) {
@@ -1009,9 +1088,10 @@ async function fetchAndRenderMatchSummary(match) {
   const summaryUrl = `${ESPN_BASE}/${match.sport}/${match.leaguePath}/summary?event=${match.id}`;
 
   try {
-    const res = await fetch(summaryUrl, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`Summary HTTP ${res.status}`);
-    const summaryData = await res.json();
+    const summaryData = await cachedFetchJson(summaryUrl, {
+      ttl: match.state === 'post' ? 1800000 : 12000,
+      channel: 'espn-summary',
+    });
 
     if (state.currentMatchId !== targetMatchId) return;
     state.currentSummary = summaryData;
@@ -1029,11 +1109,25 @@ async function fetchAndRenderMatchSummary(match) {
     renderPlayByPlay(match, summaryData);
     renderTechnicalStats(match, summaryData);
     if (state.modalOpen) renderDataCenterModalContent(match);
+    prefetchNeighborSummary();
   } catch (err) {
-    if (state.currentMatchId !== targetMatchId) return;
+    if (isAbortError(err) || state.currentMatchId !== targetMatchId) return;
     renderPlayByPlay(match, null);
     renderTechnicalStats(match, null);
   }
+}
+
+// Warm the cache for the match the carousel will show next (ESPN only).
+function prefetchNeighborSummary() {
+  const list = state.filteredMatches;
+  if (list.length < 2) return;
+  const next = list[(state.currentMatchIndex + 1) % list.length];
+  if (!next || next.provider === 'lolesports') return;
+  const url = `${ESPN_BASE}/${next.sport}/${next.leaguePath}/summary?event=${next.id}`;
+  const ttl = next.state === 'post' ? 1800000 : 12000;
+  const run = () => cachedFetchJson(url, { ttl, prefetched: true }).catch(() => {});
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 3000 });
+  else setTimeout(run, 500);
 }
 
 /* ==========================================================================
@@ -1058,11 +1152,10 @@ async function fetchLoLWindowForGame(match, gameObj) {
   //    - For completed games, this returns the 00:00 game-start frame whose `rfc460Timestamp`
   //      gives the exact second the game started!
   try {
-    const directRes = await fetch(`${LOL_LIVESTATS_BASE}/window/${gameObj.id}`, {
-      cache: 'no-store',
+    const directData = await cachedFetchJson(`${LOL_LIVESTATS_BASE}/window/${gameObj.id}`, {
+      ttl: gameObj.state === 'completed' ? 600000 : 0,
     });
-    if (directRes.ok && directRes.status === 200) {
-      const directData = await directRes.json();
+    {
       if (directData && Array.isArray(directData.frames) && directData.frames.length > 0) {
         initialWindow = directData;
         const firstTs = directData.frames[0]?.rfc460Timestamp;
@@ -1097,9 +1190,7 @@ async function fetchLoLWindowForGame(match, gameObj) {
   const probePromises = sliceMinutes.map(async (minOffset) => {
     const iso = alignTimestampTo10SecISO(baseMs + minOffset * 60000);
     const url = `${LOL_LIVESTATS_BASE}/window/${gameObj.id}?startingTime=${encodeURIComponent(iso)}`;
-    const res = await fetch(url, { cache: 'no-store' });
-    if (!res.ok || res.status === 204) return null;
-    const data = await res.json();
+    const data = await cachedFetchJson(url, { ttl: gameObj.state === 'completed' ? 600000 : 0 });
     if (data && Array.isArray(data.frames) && data.frames.length > 0) {
       return data;
     }
@@ -1159,7 +1250,9 @@ async function fetchAndRenderLoLSummary(match) {
   try {
     let cached = state.lolGamesCache.get(match.id);
     if (!cached) {
-      const detailsData = await fetchLoLEsportsJson(`getEventDetails?hl=zh-TW&id=${match.id}`);
+      const detailsData = await fetchLoLEsportsJson(`getEventDetails?hl=zh-TW&id=${match.id}`, {
+        channel: 'lol-details',
+      });
       const eventDetail = detailsData?.data?.event || {};
       const games = eventDetail?.match?.games || [];
       cached = {
@@ -1224,7 +1317,7 @@ async function fetchAndRenderLoLSummary(match) {
     renderTechnicalStats(match, synthesizedSummary);
     if (state.modalOpen) renderDataCenterModalContent(match);
   } catch (err) {
-    if (state.currentMatchId !== targetMatchId) return;
+    if (isAbortError(err) || state.currentMatchId !== targetMatchId) return;
     renderPlayByPlay(match, null);
     renderTechnicalStats(match, null);
   }
@@ -1755,20 +1848,20 @@ function renderPlayByPlay(match, summaryData) {
       `;
     })
     .join('');
+}
 
-  els.pbpFeedList.querySelectorAll('.pbp-item.clickable').forEach((item) => {
-    item.addEventListener('click', async () => {
-      const pVal = item.getAttribute('data-pbp-period');
-      const isGameCard = item.getAttribute('data-is-game-card') === '1';
-      if (pVal) {
-        await selectPeriodOrGame(pVal, false);
-      }
-      // Always switch right panel to Player Boxscore or open Deep-Dive Modal so user immediately sees the game's data
-      if (!isGameCard || String(state.selectedPeriod) === String(pVal)) {
-        openDataCenterModal();
-      }
-    });
-  });
+async function onPbpClick(e) {
+  const item = e.target.closest('.pbp-item.clickable');
+  if (!item) return;
+  const pVal = item.getAttribute('data-pbp-period');
+  const isGameCard = item.getAttribute('data-is-game-card') === '1';
+  if (pVal) {
+    await selectPeriodOrGame(pVal, false);
+  }
+  // Always switch right panel to Player Boxscore or open Deep-Dive Modal so user immediately sees the game's data
+  if (!isGameCard || String(state.selectedPeriod) === String(pVal)) {
+    openDataCenterModal();
+  }
 }
 
 /* ==========================================================================
@@ -2003,39 +2096,22 @@ function buildLeadersHTML(match, summaryData) {
 }
 
 function renderTechnicalStats(match, summaryData) {
-  const boxscoreHtml = buildPlayerBoxscoreHTML(match, summaryData);
-  const teamHtml = buildTeamComparisonHTML(match, summaryData);
-  const leadersHtml = buildLeadersHTML(match, summaryData);
+  // Lazy: only build the HTML for the tabs that are actually needed for the active view.
+  const area = els.statsContentArea;
+  const view = state.statView;
+  let html = '';
 
-  if (state.statView === 'boxscore') {
-    if (boxscoreHtml) {
-      els.statsContentArea.innerHTML = boxscoreHtml;
-      return;
-    }
-    if (teamHtml) {
-      els.statsContentArea.innerHTML = teamHtml;
-      return;
-    }
+  if (view === 'boxscore') {
+    html = buildPlayerBoxscoreHTML(match, summaryData) || buildTeamComparisonHTML(match, summaryData);
+  } else if (view === 'team') {
+    html = buildTeamComparisonHTML(match, summaryData);
   }
-
-  if (state.statView === 'team') {
-    if (teamHtml) {
-      els.statsContentArea.innerHTML = teamHtml;
-      return;
-    }
+  if (!html) {
+    html = buildLeadersHTML(match, summaryData) || buildTeamComparisonHTML(match, summaryData);
   }
-
-  if (leadersHtml) {
-    els.statsContentArea.innerHTML = leadersHtml;
-    return;
-  }
-
-  if (teamHtml) {
-    els.statsContentArea.innerHTML = teamHtml;
-    return;
-  }
-
-  els.statsContentArea.innerHTML = `<div class="empty-state">本場賽事將於開賽後即時更新完整球員/選手盒式數據 (Boxscore) 與團隊技術指標。</div>`;
+  area.innerHTML =
+    html ||
+    `<div class="empty-state">本場賽事將於開賽後即時更新完整球員/選手盒式數據 (Boxscore) 與團隊技術指標。</div>`;
 }
 
 function parseStatNumber(str) {
@@ -2297,12 +2373,16 @@ function updateRotationProgressUI() {
   const pct = Math.min(100, (state.rotateElapsedMs / totalMs) * 100);
 
   els.rotationCountdown.textContent = state.autoRotate ? `${remainSec}s` : '已鎖定單場';
-  els.rotationProgressBar.style.width = `${pct}%`;
+  els.rotationProgressBar.style.transform = `scaleX(${Math.max(0, Math.min(1, pct / 100))})`;
 }
 
-function startCarouselTick() {
+const timers = { tick: null, sync: null, summary: null };
+let lastSyncAt = Date.now();
+
+function startTimers() {
+  if (timers.tick) return;
   const tickMs = 250;
-  setInterval(() => {
+  timers.tick = setInterval(() => {
     if (!state.autoRotate || state.filteredMatches.length <= 1) return;
     state.rotateElapsedMs += tickMs;
     const totalMs = state.rotateIntervalSec * 1000;
@@ -2313,26 +2393,55 @@ function startCarouselTick() {
     updateRotationProgressUI();
   }, tickMs);
 
-  setInterval(() => {
+  timers.sync = setInterval(() => {
+    lastSyncAt = Date.now();
     syncAllScoreboards(true);
   }, 30000);
 
-  setInterval(() => {
+  timers.summary = setInterval(() => {
     const current = state.filteredMatches[state.currentMatchIndex];
     if (current) fetchAndRenderMatchSummary(current);
   }, 15000);
 }
 
-function bindEvents() {
-  els.leagueNav.querySelectorAll('.league-tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      els.leagueNav.querySelectorAll('.league-tab').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      state.activeLeagueFilter = btn.getAttribute('data-league') || 'ALL';
-      state.rotateElapsedMs = 0;
-      applyLeagueFilter(false);
-    });
+function stopTimers() {
+  Object.keys(timers).forEach((k) => {
+    if (timers[k]) clearInterval(timers[k]);
+    timers[k] = null;
   });
+}
+
+// Pause all polling/animation timers while the tab is hidden; catch up on return.
+function startCarouselTick() {
+  if (!document.hidden) startTimers();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopTimers();
+      return;
+    }
+    startTimers();
+    if (Date.now() - lastSyncAt > 30000) {
+      lastSyncAt = Date.now();
+      syncAllScoreboards(true);
+    }
+  });
+}
+
+function bindEvents() {
+  els.leagueNav.addEventListener('click', (e) => {
+    const btn = e.target.closest('.league-tab');
+    if (!btn || !els.leagueNav.contains(btn)) return;
+    els.leagueNav.querySelectorAll('.league-tab.active').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    state.activeLeagueFilter = btn.getAttribute('data-league') || 'ALL';
+    state.rotateElapsedMs = 0;
+    applyLeagueFilter(false);
+  });
+  els.tickerStrip.addEventListener('click', onTickerClick);
+  els.gamePeriodBar.addEventListener('click', makePeriodChipHandler(false));
+  if (els.modalPeriodBar) els.modalPeriodBar.addEventListener('click', makePeriodChipHandler(true));
+  els.linescoreWrapper.addEventListener('click', onLinescoreClick);
+  els.pbpFeedList.addEventListener('click', onPbpClick);
 
   els.btnPrevMatch.addEventListener('click', () => {
     selectMatchByIndex(state.currentMatchIndex - 1, true);
@@ -2408,18 +2517,18 @@ function bindEvents() {
   els.btnVoteAway.addEventListener('click', () => handleVote('away'));
   els.btnVoteHome.addEventListener('click', () => handleVote('home'));
 
-  document.querySelectorAll('.cheer-chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      const text = chip.getAttribute('data-cheer');
-      const match = state.filteredMatches[state.currentMatchIndex];
-      if (!match || !text) return;
-      pushChatMessage(match.id, {
-        author: els.chatNicknameInput.value.trim() || '觀眾',
-        text,
-        type: 'user-post',
-      });
-      spawnDanmaku(text);
+  document.addEventListener('click', (e) => {
+    const chip = e.target.closest && e.target.closest('.cheer-chip');
+    if (!chip) return;
+    const text = chip.getAttribute('data-cheer');
+    const match = state.filteredMatches[state.currentMatchIndex];
+    if (!match || !text) return;
+    pushChatMessage(match.id, {
+      author: els.chatNicknameInput.value.trim() || '觀眾',
+      text,
+      type: 'user-post',
     });
+    spawnDanmaku(text);
   });
 
   els.toggleDanmaku.addEventListener('change', () => {
@@ -2444,28 +2553,16 @@ function bindEvents() {
 
 function formatMatchTime(dateObj) {
   if (!(dateObj instanceof Date) || isNaN(dateObj.getTime())) return '--:--';
-  return dateObj.toLocaleTimeString('zh-TW', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+  return FMT_MATCH_TIME.format(dateObj);
 }
 
 function formatFullDateTime(dateObj) {
   if (!(dateObj instanceof Date) || isNaN(dateObj.getTime())) return '--';
-  return dateObj.toLocaleString('zh-TW', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+  return FMT_MATCH_TIME.format(dateObj);
 }
 
 function formatTimeNow() {
-  return new Date().toLocaleTimeString('zh-TW', { hour12: false });
+  return FMT_TIME_NOW.format(new Date());
 }
 
 function escapeHtml(str) {
