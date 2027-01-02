@@ -194,7 +194,7 @@ body {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: all 0.16s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.16s ease;
   white-space: nowrap;
 }
 
@@ -276,9 +276,12 @@ body {
 
 .rotation-progress-bar {
   height: 100%;
-  width: 0%;
+  width: 100%;
+  transform: scaleX(0);
+  transform-origin: left center;
+  will-change: transform;
   background: var(--accent-amber);
-  transition: width 0.25s linear;
+  transition: transform 0.25s linear;
 }
 
 .control-btn-group {
@@ -299,7 +302,7 @@ body {
   color: var(--text-secondary);
   font-size: 12px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
 }
 
 .ctrl-btn:hover {
@@ -356,7 +359,7 @@ body {
   border-radius: var(--radius-md);
   padding: 8px 11px;
   cursor: pointer;
-  transition: all 0.16s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.16s ease;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -920,7 +923,7 @@ body {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
 }
 
 .sub-tab.active {
@@ -1160,7 +1163,7 @@ body {
   background: var(--bg-elevated);
   color: var(--text-primary);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
 }
 
 .poll-vote-btn:hover {
@@ -1228,7 +1231,7 @@ body {
   color: var(--text-secondary);
   font-size: 11px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
 }
 
 .cheer-chip:hover {
@@ -1384,7 +1387,7 @@ body {
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
-  transition: all 0.16s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.16s ease;
 }
 
 .open-datacenter-btn:hover {
@@ -1430,7 +1433,7 @@ body {
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
 }
 
 .period-chip:hover {
@@ -1446,9 +1449,14 @@ body {
   font-weight: 700;
 }
 
+.pbp-item {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 56px;
+}
+
 .pbp-item.clickable {
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
 }
 
 .pbp-item.clickable:hover {
